@@ -1037,6 +1037,8 @@ class NetworkInfo:
 @dataclass
 class ConnectNetworkParam:
     ifname: str = "ldn"
+    ifname_active: str = "ldn-ack"
+    ifname_tap: str = "ldn-tap"
     phyname: str = "phy0"
 
     network: NetworkInfo = field(default_factory=lambda: NetworkInfo(1))
@@ -1230,7 +1232,7 @@ class Scanner:
 
         
 class STANetwork:
-    _interface: wlan.Station
+    _interface: wlan.MonitorStation
     _param: ConnectNetworkParam
     _key_derivation: KeyDerivation
 
@@ -1244,7 +1246,7 @@ class STANetwork:
     _participant_id: int
 
     def __init__(self,
-        interface: wlan.Station, param: ConnectNetworkParam,
+        interface: wlan.MonitorStation, param: ConnectNetworkParam,
         key_derivation: KeyDerivation, 
     ):
         self._interface = interface
@@ -1903,7 +1905,8 @@ async def connect(param: ConnectNetworkParam) -> AsyncGenerator[STANetwork]:
     async with wlan.create_factory() as factory:
         async with factory.connect_network(
             param.phyname, param.ifname, network.ssid.hex(), network.channel,
-            wlan_key
+            wlan_key, bssid=network.address, ifname_active=param.ifname_active,
+            ifname_tap=param.ifname_tap
         ) as interface:
             sta = STANetwork(interface, param, key_derivation)
             async with sta.start():

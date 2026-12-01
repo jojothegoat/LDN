@@ -1621,195 +1621,6 @@ class MonitorAP:
         return response
 
 
-class Station(Interface):
-    """Represents an interface in station mode."""
-
-    _ssid: str
-    _channel: int
-    _key: bytes | None
-
-    _host_address: MACAddress | None
-
-    _events: queue.Queue[EventType]
-    
-    def __init__(
-        self, wlan: nl80211.NL80211, router: route.RouteController, name: str,
-        index: int, address: MACAddress, ssid: str, channel: int,
-        key: bytes | None
-    ):
-        super().__init__(wlan, router, name, index, address)
-        
-        self._ssid = ssid
-        self._channel = channel
-        self._key = key
-        
-        self._host_address = None
-        
-        self._events = queue.create()
-    
-    async def next_event(self) -> EventType:
-        """Blocks until an interesting event occurs and returns it."""
-        return await self._events.get()
-    
-    async def send_custom_frame(self, addr: MACAddress, frame: bytes) -> None:
-        """Sends a control port frame to the given address."""
-        attrs = {
-            nl80211.NL80211_ATTR_IFINDEX: self.index(),
-            nl80211.NL80211_ATTR_FRAME: frame,
-            nl80211.NL80211_ATTR_MAC: bytes(addr),
-            nl80211.NL80211_ATTR_CONTROL_PORT_ETHERTYPE:
-                struct.pack("H", ETH_P_OUI),
-        }
-        await self._wlan.request(nl80211.NL80211_CMD_CONTROL_PORT_FRAME, attrs)
-    
-    @contextlib.asynccontextmanager
-    async def connect(self) -> AsyncGenerator[None]:
-        """
-        Connects the interface to the network. Blocks until the connection is
-        complete, or raises an exception if the connection fails. Disconnects
-        from the network when the context manager exits.
-        """
-        await self.up()
-        self.disable_ipv6()
-        async with self._connect_network():
-            async with util.background_task(self._process_messages):
-                await self._register_frame(IEEE80211_STYPE_ACTION)
-                yield
-    
-    async def _register_key(self, key: bytes) -> None:
-        """
-        Adds the encryption key to the underlying driver:
-        * Key index 0 is used for direct frames
-        * Key index 1 is used for broadcast frames
-
-        TODO: figure out if direct frames are ever used by the Nintendo Switch,
-        and if yes, should we create a new key for each station separately?
-        """
-        attrs = {
-            nl80211.NL80211_ATTR_IFINDEX: self.index(),
-            nl80211.NL80211_ATTR_MAC: self._host_address,
-            nl80211.NL80211_ATTR_KEY: {
-                nl80211.NL80211_KEY_IDX: 0,
-                nl80211.NL80211_KEY_DATA: key,
-                nl80211.NL80211_KEY_CIPHER: WLAN_CIPHER_SUITE_CCMP
-            }
-        }
-        await self._wlan.request(nl80211.NL80211_CMD_NEW_KEY, attrs)
-        
-        attrs = {
-            nl80211.NL80211_ATTR_IFINDEX: self.index(),
-            nl80211.NL80211_ATTR_KEY: {
-                nl80211.NL80211_KEY_IDX: 1,
-                nl80211.NL80211_KEY_DATA: key,
-                nl80211.NL80211_KEY_CIPHER: WLAN_CIPHER_SUITE_CCMP
-            }
-        }
-        await self._wlan.request(nl80211.NL80211_CMD_NEW_KEY, attrs)
-    
-    @contextlib.asynccontextmanager
-    async def _connect_network(self) -> AsyncGenerator[None]:
-        """
-        Joins the network through the underlying driver. Blocks until the
-        network has been joined. Raises an exception if the network could not be
-        joined.
-
-        The network is disconnected when the context manager exits.
-        """
-
-        rsn = RSNElement(
-            group_cipher_suite = WLAN_CIPHER_SUITE_CCMP,
-            pairwise_cipher_suites = [WLAN_CIPHER_SUITE_CCMP],
-            akm_suites = [WLAN_AKM_SUITE_PSK],
-            capabilities = 12
-        )
-        
-        elements = {
-            WLAN_EID_RSN: rsn.encode()
-        }
-        
-        attrs = {
-            nl80211.NL80211_ATTR_IFINDEX: self.index(),
-            nl80211.NL80211_ATTR_SSID: self._ssid.encode(),
-            nl80211.NL80211_ATTR_WIPHY_FREQ: Channels[self._channel],
-            nl80211.NL80211_ATTR_AUTH_TYPE:
-                nl80211.NL80211_AUTHTYPE_OPEN_SYSTEM,
-            
-            nl80211.NL80211_ATTR_CONTROL_PORT: True,
-            nl80211.NL80211_ATTR_CONTROL_PORT_ETHERTYPE:
-                struct.pack("H", ETH_P_OUI),
-            nl80211.NL80211_ATTR_CONTROL_PORT_OVER_NL80211: True,
-            nl80211.NL80211_ATTR_SOCKET_OWNER: True
-        }
-
-        if self._key is not None:
-            attrs[nl80211.NL80211_ATTR_CIPHER_SUITES_PAIRWISE] = \
-                struct.pack("I", WLAN_CIPHER_SUITE_CCMP)
-            attrs[nl80211.NL80211_ATTR_CIPHER_SUITE_GROUP] = \
-                WLAN_CIPHER_SUITE_CCMP
-            attrs[nl80211.NL80211_ATTR_AKM_SUITES] = \
-                struct.pack("I", WLAN_AKM_SUITE_PSK)
-            attrs[nl80211.NL80211_ATTR_IE] = encode_elements(elements)
-            attrs[nl80211.NL80211_ATTR_PRIVACY] = True
-        else:
-            # If no key is provided, the frames are not encrypted.
-            attrs[nl80211.NL80211_ATTR_PRIVACY] = False
-
-        await self._wlan.request(nl80211.NL80211_CMD_CONNECT, attrs)
-        
-        while True:
-            message = await self._wlan.receive()
-            if message.type == nl80211.NL80211_CMD_CONNECT:
-                status = message.attributes[nl80211.NL80211_ATTR_STATUS_CODE]
-                if status != WLAN_STATUS_SUCCESS:
-                    error = f"Connect failed with status code {status}"
-                    raise ConnectionError(error)
-                break
-        
-        try:
-            self._host_address = message.attributes[nl80211.NL80211_ATTR_MAC]
-            if self._key is not None:
-                await self._register_key(self._key)
-            yield
-        finally:
-            attrs = {nl80211.NL80211_ATTR_IFINDEX: self.index()}
-            await self._wlan.request(nl80211.NL80211_CMD_DISCONNECT, attrs)
-    
-    async def _process_messages(self) -> None:
-        """
-        Processes messages from the underlying driver and adds interesting
-        events to the event queue.
-        """
-        while True:
-            message = await self._wlan.receive()
-            if message.type == nl80211.NL80211_CMD_FRAME:
-                frame = ActionFrame()
-                frame.decode(message.attributes[nl80211.NL80211_ATTR_FRAME])
-                freq = message.attributes[nl80211.NL80211_ATTR_WIPHY_FREQ]
-                await self._events.put(ActionFrameEvent(frame, freq))
-            elif message.type == nl80211.NL80211_CMD_CONTROL_PORT_FRAME:
-                mac = MACAddress(message.attributes[nl80211.NL80211_ATTR_MAC])
-                data = message.attributes[nl80211.NL80211_ATTR_FRAME]
-                await self._events.put(CustomFrameEvent(mac, data))
-            elif message.type == nl80211.NL80211_CMD_DEL_STATION:
-                mac = MACAddress(message.attributes[nl80211.NL80211_ATTR_MAC])
-                await self._events.put(DisassociationEvent(mac))
-    
-    async def set_authorized(self) -> None:
-        """
-        Marks the interface as being authorized.
-
-        TODO: when there are more participants in the network, should we mark
-        them as authorized as well?
-        """
-        flag = 1 << nl80211.NL80211_STA_FLAG_AUTHORIZED
-        attrs = {
-            nl80211.NL80211_ATTR_IFINDEX: self.index(),
-            nl80211.NL80211_ATTR_MAC: self._host_address,
-            nl80211.NL80211_ATTR_STA_FLAGS2: struct.pack("II", flag, flag)
-        }
-        await self._wlan.request(nl80211.NL80211_CMD_SET_STATION, attrs)
-
-
 class Tap(Interface):
     _file: trio._file_io.AsyncIOWrapper
 
@@ -1825,6 +1636,290 @@ class Tap(Interface):
     
     async def read(self) -> bytes:
         return await self._file.read(4096)
+
+
+class MonitorStation:
+    """
+    Implements a station on top of monitor mode, the counterpart of MonitorAP.
+
+    No managed interface is needed: the 802.11 authentication and association
+    are injected, data frames are encrypted and decrypted in software (AES-CCMP)
+    and IP traffic is bridged to a TAP interface. Because it only uses monitor
+    mode interfaces, a station and an access point can share a single radio on
+    drivers that do not allow managed and monitor mode at the same time.
+
+    The interface is shaped like what STANetwork expects: control port frames,
+    events and the address / neighbor helpers.
+    """
+
+    # An injected frame is easily lost, so the handshake is retried.
+    HANDSHAKE_ATTEMPTS = 6
+    HANDSHAKE_TIMEOUT = 0.6
+
+    _monitor: Monitor
+    _tap: Tap
+
+    _bssid: MACAddress
+    _ssid: str
+    _channel: int
+    _key: bytes | None
+
+    _events: queue.Queue[EventType]
+
+    _sequence_id: int
+    _data_nonce: int
+
+    def __init__(
+        self, monitor: Monitor, tap: Tap, bssid: MACAddress, ssid: str,
+        channel: int, key: bytes | None
+    ):
+        self._monitor = monitor
+        self._tap = tap
+
+        self._bssid = bssid
+        self._ssid = ssid
+        self._channel = channel
+        self._key = key
+
+        self._events = queue.create()
+
+        self._sequence_id = 0
+        self._data_nonce = 0
+
+    def address(self) -> MACAddress:
+        return self._monitor.address()
+
+    async def next_event(self) -> EventType:
+        """Blocks until an interesting event occurs and returns it."""
+        return await self._events.get()
+
+    async def send_custom_frame(self, addr: MACAddress, frame: bytes) -> None:
+        """Sends a control port frame to the given address."""
+        await self._send_data(addr, ETH_P_OUI, frame)
+
+    async def set_authorized(self) -> None:
+        """
+        Nothing to do: there is no kernel station entry in monitor mode, every
+        data frame is handled by this class.
+        """
+
+    async def add_address(
+        self, local: str, broadcast: str, prefix: int = 24
+    ) -> None:
+        await self._tap.add_address(local, broadcast, prefix)
+
+    async def add_neighbor(self, ipaddr: str, macaddr: MACAddress) -> None:
+        await self._tap.add_neighbor(ipaddr, macaddr)
+
+    async def remove_neighbor(self, ipaddr: str, macaddr: MACAddress) -> None:
+        await self._tap.remove_neighbor(ipaddr, macaddr)
+
+    @contextlib.asynccontextmanager
+    async def connect(self) -> AsyncGenerator[None]:
+        """
+        Authenticates and associates with the network. Blocks until the
+        association is complete, or raises an exception if it fails. Leaves the
+        network when the context manager exits.
+        """
+        self._tap.disable_ipv6()
+        await self._authenticate()
+        await self._associate()
+        try:
+            async with util.create_nursery() as nursery:
+                nursery.start_soon(self._receive_frames)
+                nursery.start_soon(self._forward_tap_frames)
+                yield
+        finally:
+            await self._deauthenticate()
+
+    async def _send_frame(self, frame: FrameType) -> None:
+        self._sequence_id = (self._sequence_id + 1) & 0xFFF
+        frame.sequence_id = self._sequence_id
+        await self._monitor.send_frame(frame)
+
+    async def _send_data(
+        self, target: MACAddress, protocol: int, payload: bytes
+    ) -> None:
+        """Sends a frame as an encrypted data frame (station to access point)."""
+        snap = SNAPHeader()
+        snap.protocol = protocol
+        snap.payload = payload
+
+        data = DataFrame()
+        data.target = target
+        data.source = self.address()
+        data.bssid = self._bssid
+        data.payload = snap.encode()
+        data.tods = True
+        if self._key:
+            self._data_nonce += 1
+            key_id = 1 if target.is_broadcast() else 0
+            data.encrypt(self._key, self._data_nonce, key_id)
+
+        await self._send_frame(data)
+
+    async def _exchange(
+        self, frame: FrameType, subtype: int,
+        match: typing.Callable[[typing.Any], bool], what: str
+    ) -> typing.Any:
+        """
+        Sends the frame until a matching response arrives. Raises an exception
+        if there is no response, which usually means that injection or the
+        acknowledgements do not work.
+        """
+        for _ in range(self.HANDSHAKE_ATTEMPTS):
+            await self._send_frame(frame)
+            with trio.move_on_after(self.HANDSHAKE_TIMEOUT):
+                while True:
+                    response = await self._monitor.recv_frame(
+                        mgmt_subtype_filter=[subtype]
+                    )
+                    if match(response):
+                        return response
+        raise ConnectionError(f"No {what} response from the access point")
+
+    async def _authenticate(self) -> None:
+        """Performs the open system 802.11 authentication."""
+        me = self.address()
+
+        frame = AuthenticationFrame()
+        frame.source = me
+        frame.target = self._bssid
+        frame.bssid = self._bssid
+        frame.algorithm = WLAN_AUTH_OPEN
+        frame.sequence = 1
+
+        def match(response: AuthenticationFrame) -> bool:
+            return response.source == self._bssid and \
+                response.target == me and response.sequence == 2
+
+        response = await self._exchange(
+            frame, IEEE80211_STYPE_AUTH, match, "authentication"
+        )
+        if response.status_code != WLAN_STATUS_SUCCESS:
+            raise ConnectionError(
+                f"Authentication failed with status code {response.status_code}"
+            )
+
+    async def _associate(self) -> None:
+        """Associates with the access point."""
+        me = self.address()
+
+        elements = {
+            WLAN_EID_SSID: self._ssid.encode(),
+            WLAN_EID_SUPP_RATES: b"\x82\x84\x8b\x96\x0c\x12\x18\x24",
+        }
+        capabilities = 0x0001 # ESS
+        if self._key is not None:
+            rsn = RSNElement(
+                group_cipher_suite = WLAN_CIPHER_SUITE_CCMP,
+                pairwise_cipher_suites = [WLAN_CIPHER_SUITE_CCMP],
+                akm_suites = [WLAN_AKM_SUITE_PSK],
+                capabilities = 12
+            )
+            elements[WLAN_EID_RSN] = rsn.encode()
+            capabilities |= 0x0010 # Privacy
+
+        frame = AssociationRequest()
+        frame.source = me
+        frame.target = self._bssid
+        frame.capability_information = capabilities
+        frame.listen_interval = 10
+        frame.elements = elements
+
+        def match(response: AssociationResponse) -> bool:
+            return response.source == self._bssid and response.target == me
+
+        response = await self._exchange(
+            frame, IEEE80211_STYPE_ASSOC_RESP, match, "association"
+        )
+        if response.status_code != WLAN_STATUS_SUCCESS:
+            raise ConnectionError(
+                f"Association failed with status code {response.status_code}"
+            )
+
+    async def _deauthenticate(self) -> None:
+        """Tells the access point that we are leaving (best effort)."""
+        frame = DeauthenticationFrame()
+        frame.source = self.address()
+        frame.target = self._bssid
+        frame.bssid = self._bssid
+        frame.reason = WLAN_REASON_UNSPECIFIED
+        try:
+            await self._send_frame(frame)
+        except OSError:
+            logger.debug("Could not send the deauthentication frame")
+
+    async def _receive_frames(self) -> None:
+        """
+        Processes incoming frames and adds interesting events to the event
+        queue. Data frames are always parsed, management frames only if they
+        are used here (beacon frames are expensive to parse).
+        """
+        subtypes = [
+            IEEE80211_STYPE_ACTION,
+            IEEE80211_STYPE_DEAUTH,
+            IEEE80211_STYPE_DISASSOC,
+        ]
+        while True:
+            frame = await self._monitor.recv_frame(mgmt_subtype_filter=subtypes)
+            if isinstance(frame, ActionFrame):
+                if frame.source == self._bssid:
+                    event = ActionFrameEvent(frame, Channels[self._channel])
+                    await self._events.put(event)
+            elif isinstance(frame, (DisassociationFrame, DeauthenticationFrame)):
+                if frame.source == self._bssid:
+                    await self._events.put(DisassociationEvent(frame.source))
+            elif isinstance(frame, DataFrame):
+                await self._process_data_frame(frame)
+
+    async def _process_data_frame(self, frame: DataFrame) -> None:
+        """
+        Decrypts a data frame that is meant for us. Control port frames become
+        events, everything else is written to the TAP interface.
+        """
+        if frame.target != self.address() and not frame.target.is_broadcast():
+            return
+
+        try:
+            if frame.protected:
+                if self._key is None:
+                    logger.warning(
+                        "Received protected data frame but no key was registered"
+                    )
+                    return
+                frame.decrypt(self._key)
+
+            snap = SNAPHeader()
+            snap.decode(frame.payload)
+        except Exception as e:
+            logger.debug(f"Ignoring undecodable data frame: {e}")
+            return
+
+        if snap.protocol == ETH_P_OUI:
+            await self._events.put(CustomFrameEvent(frame.source, snap.payload))
+            return
+
+        ethernet = EthernetFrame()
+        ethernet.source = frame.source
+        ethernet.target = frame.target
+        ethernet.protocol = snap.protocol
+        ethernet.payload = snap.payload
+        await self._tap.write(ethernet.encode())
+
+    async def _forward_tap_frames(self) -> None:
+        """Sends the frames that Linux writes to the TAP interface."""
+        while True:
+            data = await self._tap.read()
+            ethernet = EthernetFrame()
+            try:
+                ethernet.decode(data)
+            except Exception as e:
+                logger.debug(f"Ignoring invalid frame from the TAP: {e}")
+                continue
+            await self._send_data(
+                ethernet.target, ethernet.protocol, ethernet.payload
+            )
 
 
 class Factory:
@@ -1888,24 +1983,25 @@ class Factory:
     @contextlib.asynccontextmanager
     async def connect_network(
         self, phyname: str, ifname: str, ssid: str, channel: int,
-        key: bytes | None
-    ) -> AsyncGenerator[Station]:
+        key: bytes | None, *, bssid: MACAddress, ifname_active: str,
+        ifname_tap: str
+    ) -> AsyncGenerator[MonitorStation]:
         """
-        Creates an interface in station mode and connects it to the given SSID.
+        Joins the network with the given SSID and BSSID, using monitor mode
+        interfaces only: one passive monitor for receiving and transmitting, one
+        active monitor so that incoming frames are acknowledged, and a TAP
+        interface for the IP traffic. No managed interface is created, so this
+        can be combined with create_monitor_ap on a single radio.
         """
-        async with self._create_interface(
-            phyname, ifname, nl80211.NL80211_IFTYPE_STATION
-        ) as attributes:
-            index = attributes[nl80211.NL80211_ATTR_IFINDEX]
-            address = MACAddress(attributes[nl80211.NL80211_ATTR_MAC])
+        async with self.create_monitor(phyname, ifname, channel) as monitor:
+            async with self.create_monitor(phyname, ifname_active, active=True):
+                async with self.create_tap(
+                    ifname_tap, monitor.address(), mtu=1400
+                ) as tap:
+                    sta = MonitorStation(monitor, tap, bssid, ssid, channel, key)
+                    async with sta.connect():
+                        yield sta
 
-            sta = Station(
-                self._wlan, self._router, ifname, index, address, ssid, channel,
-                key
-            )
-            async with sta.connect():
-                yield sta
-    
     @contextlib.asynccontextmanager
     async def create_tap(
         self, ifname: str, address: MACAddress, mtu: int | None = None

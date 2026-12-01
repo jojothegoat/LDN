@@ -36,3 +36,10 @@ Joining a network has never been an issue, but this protocol makes it difficult 
 Currently, the package implements the access point entirely in monitor mode. Two monitor mode interfaces are created, one in active mode and one in passive mode. This may depend on the driver, but my `mt7921e` driver could not send frames in active monitor mode, while passive mode does not acknowledge incoming frames. Creating two monitor mode interfaces solved this issue. The data frames are parsed, decrypted and written to a TAP interface so that Linux becomes aware of them. This seems to work quite well.
 
 The only downside of using monitor mode is performance. In an experiment, the data transfer speed via TCP was around 20 KB/s.
+
+### The `monitors-only` branch
+This branch also joins networks in monitor mode, so that no managed interface is ever created. `ldn.connect` uses `wlan.MonitorStation` instead of a kernel station: the 802.11 authentication and association are injected, data frames are encrypted and decrypted in software, control port frames become `CustomFrameEvent`s and IP traffic is bridged to a TAP interface, exactly like the access point does. Three interfaces are created per joined network (`ifname`, `ifname_active` and `ifname_tap` in `ConnectNetworkParam`), so the names must differ from those of a network that is hosted at the same time.
+
+The point is that joining a network and hosting one no longer compete for the radio: drivers such as `mt76` do not allow a managed and a monitor interface on the same phy, but several monitor interfaces work fine.
+
+The managed `wlan.Station` has been removed. `ldn.scan` and `ldn.create_network` are unchanged. Offline tests for the new class are in `tests/` (`python -m pytest tests`).
